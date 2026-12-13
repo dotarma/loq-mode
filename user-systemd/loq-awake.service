@@ -1,0 +1,13 @@
+[Unit]
+Description=LOQ Keep Monitor Awake (blocks screen lock, display off, and auto-sleep)
+PartOf=graphical-session.target
+After=plasma-workspace.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/systemd-inhibit --what=idle:sleep --who=loq-mode --why="Keep Monitor Awake" --mode=block /usr/bin/kde-inhibit --power --screenSaver /usr/bin/sleep infinity
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=plasma-workspace.target

@@ -1,0 +1,7 @@
+[Unit]
+Description=Switch Lenovo LOQ 15ARP10E AC Gaming / Battery Ultrabook mode
+After=power-profiles-daemon.service scx_loader.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/loq-mode auto

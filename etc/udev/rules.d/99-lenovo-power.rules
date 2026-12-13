@@ -1,0 +1,1 @@
+SUBSYSTEM=="power_supply", KERNEL=="ADP0", ACTION=="change", RUN+="/usr/bin/systemctl start --no-block loq-power-switch.service"

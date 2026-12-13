@@ -1,0 +1,12 @@
+[Unit]
+Description=Sync Lenovo LOQ eDP-1 refresh rate on KDE Wayland login
+After=plasma-kwin_wayland.service
+PartOf=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStartPre=/bin/sleep 2
+ExecStart=/bin/sh -c 'if [ "$(cat /sys/class/power_supply/ADP0/online 2>/dev/null)" = "1" ]; then kscreen-doctor output.eDP-1.mode.1920x1080@144; else kscreen-doctor output.eDP-1.mode.1920x1080@60; fi'
+
+[Install]
+WantedBy=plasma-workspace.target

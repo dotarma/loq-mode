@@ -1,0 +1,829 @@
+#!/usr/bin/env bash
+# Lenovo LOQ 15ARP10E (Ryzen 7 7735HS + RTX 4050) Dual-Mode Power Manager
+# - AC Mode: Full Gaming Performance (65W GPU, 59/70W CPU, 4.83GHz Boost, 144Hz, scx_lavd Gaming)
+# - Battery Mode: Ultrabook Efficiency (low-power EC, 3.2GHz no-boost, 407MHz idle, 60Hz, scx_lavd PowerSave)
+# - Default Conservation Mode: OFF (0 = charge to 100%)
+# - Includes post-sleep brightness/dimming recovery
+
+set -u
+
+WMI_PROFILE="/sys/class/platform-profile/platform-profile-0/profile"
+WMI_ATTR="/sys/class/firmware-attributes/lenovo-wmi-other-0/attributes"
+CONSERVE_SYSFS="/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode"
+AC_ONLINE="/sys/class/power_supply/ADP0/online"
+CONF_FILE="/etc/loq-mode.conf"
+LOCK_FILE="/run/loq-mode.lock"
+MEMBOOST_STATE="/run/loq-memboost.state"
+MEMBOOST_CGROUP="/sys/fs/cgroup/loq-memboost"
+
+# Default conservation mode is OFF (0 = charge to 100%)
+CONSERVE=0
+if [ -r "$CONF_FILE" ]; then
+    # shellcheck disable=SC1090
+    source "$CONF_FILE" 2>/dev/null || true
+fi
+
+CMD="${1:-status}"
+
+write_if_exists() {
+    local val="$1"
+    local path="$2"
+    if [ -w "$path" ]; then
+        printf '%s' "$val" > "$path" 2>/dev/null || true
+    fi
+}
+
+apply_conserve_setting() {
+    write_if_exists "${CONSERVE:-0}" "$CONSERVE_SYSFS"
+}
+
+save_conserve_setting() {
+    local val="$1"
+    CONSERVE="$val"
+    cat > "$CONF_FILE" <<EOF
+# Default Lenovo Battery Conservation Mode
+# 0 = OFF (charge to 100%), 1 = ON (cap ~80%)
+CONSERVE=${val}
+EOF
+    apply_conserve_setting
+}
+
+for_each_wayland_user() {
+    local callback="$1"
+    shift
+    for runtime_dir in /run/user/*; do
+        [ -d "$runtime_dir" ] || continue
+        local uid
+        uid="$(basename "$runtime_dir")"
+        [ "$uid" -ge 1000 ] 2>/dev/null || continue
+
+        local sock=""
+        for s in "$runtime_dir"/wayland-*; do
+            [ -S "$s" ] || continue
+            sock="$(basename "$s")"
+            break
+        done
+        [ -n "$sock" ] || continue
+
+        local user
+        user="$(id -nu "$uid" 2>/dev/null || true)"
+        [ -n "$user" ] || continue
+
+        "$callback" "$user" "$runtime_dir" "$sock" "$@"
+    done
+}
+
+_set_display_hz_user() {
+    local user="$1"
+    local runtime_dir="$2"
+    local sock="$3"
+    local target_hz="$4"
+    local target_mode="1920x1080@${target_hz}"
+
+    local out
+    out="$(timeout 4 runuser -u "$user" -- env \
+        XDG_RUNTIME_DIR="$runtime_dir" \
+        WAYLAND_DISPLAY="$sock" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
+        kscreen-doctor -o 2>/dev/null || true)"
+
+    if printf '%s\n' "$out" | grep -qE "1920x1080@${target_hz}\.[0-9]+\*"; then
+        return 0
+    fi
+
+    timeout 5 runuser -u "$user" -- env \
+        XDG_RUNTIME_DIR="$runtime_dir" \
+        WAYLAND_DISPLAY="$sock" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
+        kscreen-doctor "output.eDP-1.mode.${target_mode}" >/dev/null 2>&1 || true
+}
+
+set_display_hz() {
+    for_each_wayland_user _set_display_hz_user "$1"
+}
+
+_fix_dimming_user() {
+    local user="$1"
+    local runtime_dir="$2"
+    local sock="$3"
+
+    local out
+    out="$(timeout 4 runuser -u "$user" -- env \
+        XDG_RUNTIME_DIR="$runtime_dir" \
+        WAYLAND_DISPLAY="$sock" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
+        kscreen-doctor -o 2>/dev/null || true)"
+
+    # If KWin is stuck with dimming < 100% (e.g. "dimming to 30%"), restart powerdevil to clear it
+    if printf '%s\n' "$out" | grep -q "dimming to " && ! printf '%s\n' "$out" | grep -q "dimming to 100%"; then
+        logger -t loq-mode "Detected stuck KWin dimming after wake for user $user; resetting plasma-powerdevil"
+        timeout 5 runuser -u "$user" -- env \
+            XDG_RUNTIME_DIR="$runtime_dir" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
+            systemctl --user restart plasma-powerdevil.service >/dev/null 2>&1 || true
+        sleep 1
+    fi
+}
+
+fix_resume_brightness() {
+    # 1. Clear stuck KWin/PowerDevil dimming multiplier (e.g. stuck at 30%)
+    for_each_wayland_user _fix_dimming_user
+
+    # 2. Force AMD GPU eDP backlight hardware PWM register refresh after S0ix wake
+    for bl in /sys/class/backlight/amdgpu_bl*; do
+        [ -w "$bl/brightness" ] || continue
+        local cur max nudge
+        cur="$(cat "$bl/brightness" 2>/dev/null || echo 0)"
+        max="$(cat "$bl/max_brightness" 2>/dev/null || echo 65535)"
+        if [ "$cur" -gt 10 ] 2>/dev/null; then
+            nudge=$((cur - 1))
+            printf '%s' "$nudge" > "$bl/brightness" 2>/dev/null || true
+            sleep 0.05
+            printf '%s' "$cur" > "$bl/brightness" 2>/dev/null || true
+        elif [ "$cur" -ge 0 ] && [ "$max" -gt 10 ] 2>/dev/null; then
+            nudge=$((cur + 1))
+            printf '%s' "$nudge" > "$bl/brightness" 2>/dev/null || true
+            sleep 0.05
+            printf '%s' "$cur" > "$bl/brightness" 2>/dev/null || true
+        fi
+    done
+    logger -t loq-mode "Completed post-resume brightness recovery"
+}
+
+set_scx_mode() {
+    local mode="$1"
+    if command -v scxctl >/dev/null 2>&1; then
+        if ! systemctl is-active --quiet scx_loader.service 2>/dev/null; then
+            systemctl start scx_loader.service >/dev/null 2>&1 || true
+            sleep 0.5
+        fi
+        local i
+        for i in 1 2 3; do
+            if scxctl switch -s lavd -m "$mode" >/dev/null 2>&1 \
+                || scxctl start -s lavd -m "$mode" >/dev/null 2>&1; then
+                return 0
+            fi
+            sleep 1
+        done
+    fi
+}
+
+set_abm() {
+    local level="$1"
+    for p in /sys/class/drm/card*-eDP-*/amdgpu/panel_power_savings; do
+        [ -w "$p" ] && printf '%s' "$level" > "$p" 2>/dev/null || true
+    done
+}
+
+apply_ac() {
+    # 0. Re-enable global CPU boost BEFORE PPD switches (prevents EINVAL on per-policy boost)
+    write_if_exists "1" "/sys/devices/system/cpu/cpufreq/boost"
+    apply_conserve_setting
+
+    # 1. Sync power-profiles-daemon / KDE PowerDevil
+    if command -v powerprofilesctl >/dev/null 2>&1; then
+        powerprofilesctl set performance >/dev/null 2>&1 || true
+    fi
+    sleep 0.5
+
+    # 2. Lenovo WMI Custom Profile - Unlock Full Hardware Power & Thermal Ceilings
+    write_if_exists "custom" "$WMI_PROFILE"
+    if [ -d "$WMI_ATTR" ]; then
+        write_if_exists "59"  "$WMI_ATTR/ppt_pl1_spl/current_value"
+        write_if_exists "59"  "$WMI_ATTR/ppt_pl2_sppt/current_value"
+        write_if_exists "70"  "$WMI_ATTR/ppt_pl3_fppt/current_value"
+        write_if_exists "40"  "$WMI_ATTR/ppt_cpu_cl/current_value"
+        write_if_exists "100" "$WMI_ATTR/cpu_temp/current_value"
+        write_if_exists "87"  "$WMI_ATTR/gpu_temp/current_value"
+        write_if_exists "45"  "$WMI_ATTR/gpu_nv_ac_offset/current_value"
+    fi
+
+    # 3. CPU: Full Precision Boost 2 (4.83 GHz) + Performance Governor/EPP
+    write_if_exists "1" "/sys/devices/system/cpu/cpufreq/boost"
+    for cpu in /sys/devices/system/cpu/cpu[0-9]*/cpufreq; do
+        write_if_exists "performance" "$cpu/scaling_governor"
+        write_if_exists "4830600"     "$cpu/scaling_max_freq"
+        write_if_exists "1105800"     "$cpu/scaling_min_freq"
+    done
+
+    # 4. Scheduler: scx_lavd Gaming mode (best frame pacing & 1% lows)
+    set_scx_mode "gaming"
+
+    # 5. Display: 144Hz + ABM Off (full color accuracy)
+    set_abm "0"
+    set_display_hz "144"
+
+    # 6. Low-Latency I/O, Network & Audio
+    write_if_exists "performance" "/sys/module/pcie_aspm/parameters/policy"
+    command -v iw >/dev/null 2>&1 && iw dev wlp4s0 set power_save off >/dev/null 2>&1 || true
+    write_if_exists "0" "/sys/module/snd_hda_intel/parameters/power_save"
+
+    # Keep NVMe, Ethernet, WiFi awake for zero latency; keep NVIDIA GPU on auto (RTD3 D3cold on desktop)
+    for dev in 0000:02:00.0 0000:03:00.0 0000:04:00.0; do
+        write_if_exists "on" "/sys/bus/pci/devices/$dev/power/control"
+    done
+    for dev in 0000:01:00.0 0000:01:00.1; do
+        write_if_exists "auto" "/sys/bus/pci/devices/$dev/power/control"
+    done
+
+    if [ ! -f "$MEMBOOST_STATE" ]; then
+        sysctl -q -w vm.dirty_writeback_centisecs=500 vm.laptop_mode=0 2>/dev/null || true
+    fi
+    logger -t loq-mode "Applied AC Max Gaming Performance mode"
+}
+
+apply_battery() {
+    apply_conserve_setting
+
+    # 1. Sync power-profiles-daemon / KDE PowerDevil
+    if command -v powerprofilesctl >/dev/null 2>&1; then
+        powerprofilesctl set power-saver >/dev/null 2>&1 || true
+    fi
+    sleep 0.5
+
+    # 2. Lenovo WMI Low-Power Profile (quiet fans, 20W GPU cap if ever woken)
+    write_if_exists "low-power" "$WMI_PROFILE"
+
+    # 3. CPU: Ultrabook Efficiency (powersave + EPP power + 407MHz idle + no boost spikes -> 3.2GHz cap)
+    for cpu in /sys/devices/system/cpu/cpu[0-9]*/cpufreq; do
+        write_if_exists "powersave" "$cpu/scaling_governor"
+        write_if_exists "power"     "$cpu/energy_performance_preference"
+        write_if_exists "407400"    "$cpu/scaling_min_freq"
+    done
+    write_if_exists "0" "/sys/devices/system/cpu/cpufreq/boost"
+
+    # 4. Scheduler: scx_lavd PowerSave mode (core compaction for deep C-states)
+    set_scx_mode "powersave"
+
+    # 5. Display: 60Hz + AMD ABM Level 2 (saves ~3-4W combined)
+    set_abm "2"
+    set_display_hz "60"
+
+    # 6. Deep Power Saving for PCIe, WiFi, Audio, NVMe & Disk Writeback
+    write_if_exists "powersupersave" "/sys/module/pcie_aspm/parameters/policy"
+    if [ ! -f "$MEMBOOST_STATE" ]; then
+        command -v iw >/dev/null 2>&1 && iw dev wlp4s0 set power_save on >/dev/null 2>&1 || true
+        sysctl -q -w vm.dirty_writeback_centisecs=1500 vm.laptop_mode=5 2>/dev/null || true
+    fi
+    write_if_exists "1" "/sys/module/snd_hda_intel/parameters/power_save"
+
+    for dev in 0000:01:00.0 0000:01:00.1 0000:02:00.0 0000:03:00.0 0000:05:00.2; do
+        write_if_exists "auto" "/sys/bus/pci/devices/$dev/power/control"
+    done
+
+    logger -t loq-mode "Applied Battery Ultrabook mode"
+}
+
+apply_balanced() {
+    write_if_exists "1" "/sys/devices/system/cpu/cpufreq/boost"
+    apply_conserve_setting
+
+    if command -v powerprofilesctl >/dev/null 2>&1; then
+        powerprofilesctl set balanced >/dev/null 2>&1 || true
+    fi
+    sleep 0.5
+
+    write_if_exists "balanced" "$WMI_PROFILE"
+
+    write_if_exists "1" "/sys/devices/system/cpu/cpufreq/boost"
+    for cpu in /sys/devices/system/cpu/cpu[0-9]*/cpufreq; do
+        write_if_exists "powersave"           "$cpu/scaling_governor"
+        write_if_exists "balance_performance" "$cpu/energy_performance_preference"
+        write_if_exists "4830600"             "$cpu/scaling_max_freq"
+        write_if_exists "1105800"             "$cpu/scaling_min_freq"
+    done
+
+    set_scx_mode "auto"
+    set_abm "0"
+    set_display_hz "144"
+
+    write_if_exists "default" "/sys/module/pcie_aspm/parameters/policy"
+    command -v iw >/dev/null 2>&1 && iw dev wlp4s0 set power_save off >/dev/null 2>&1 || true
+    write_if_exists "1" "/sys/module/snd_hda_intel/parameters/power_save"
+    if [ ! -f "$MEMBOOST_STATE" ]; then
+        sysctl -q -w vm.dirty_writeback_centisecs=500 vm.laptop_mode=0 2>/dev/null || true
+    fi
+    logger -t loq-mode "Applied Balanced mode"
+}
+
+# ==============================================================================
+# [EXPERIMENTAL] Boost Memory for High-Speed Downloads
+# Concentrates physical RAM + large writeback & TCP recv buffers onto 1 target
+# process (higher sustained download speed in exchange for much higher RAM use)
+# ==============================================================================
+memboost_setup_cgroup() {
+    mkdir -p "$MEMBOOST_CGROUP" 2>/dev/null || return 1
+    # Reserve 50% of total RAM as soft-protected memory.low for the download cgroup
+    local mem_kb reserve_bytes
+    mem_kb="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 8388608)"
+    reserve_bytes=$(( (mem_kb * 1024) / 2 ))
+    write_if_exists "$reserve_bytes" "$MEMBOOST_CGROUP/memory.low"
+    write_if_exists "0"              "$MEMBOOST_CGROUP/memory.swap.max"
+    write_if_exists "1000"           "$MEMBOOST_CGROUP/io.weight"
+    write_if_exists "500"            "$MEMBOOST_CGROUP/cpu.weight"
+}
+
+memboost_save_sysctls() {
+    [ -f "$MEMBOOST_STATE" ] && return 0
+    local keys=(
+        vm.dirty_ratio
+        vm.dirty_background_ratio
+        vm.dirty_expire_centisecs
+        vm.dirty_writeback_centisecs
+        vm.swappiness
+        vm.vfs_cache_pressure
+        vm.min_free_kbytes
+        vm.laptop_mode
+        net.core.rmem_max
+        net.core.wmem_max
+        net.core.rmem_default
+        net.core.optmem_max
+        net.core.netdev_max_backlog
+        net.ipv4.tcp_rmem
+        net.ipv4.tcp_wmem
+        net.ipv4.tcp_slow_start_after_idle
+        net.ipv4.tcp_moderate_rcvbuf
+    )
+    : > "$MEMBOOST_STATE"
+    local k val
+    for k in "${keys[@]}"; do
+        val="$(sysctl -n "$k" 2>/dev/null | tr '\t' ' ' || true)"
+        [ -n "$val" ] && printf '%s=%s\n' "$k" "$val" >> "$MEMBOOST_STATE"
+    done
+}
+
+memboost_apply_sysctls() {
+    # Large RAM write-back cache (absorbs DRAM-less NVMe write stalls during fast downloads)
+    sysctl -q -w \
+        vm.dirty_ratio=60 \
+        vm.dirty_background_ratio=35 \
+        vm.dirty_expire_centisecs=6000 \
+        vm.dirty_writeback_centisecs=1500 \
+        vm.swappiness=150 \
+        vm.vfs_cache_pressure=20 \
+        vm.min_free_kbytes=131072 \
+        vm.laptop_mode=0 \
+        net.core.rmem_max=134217728 \
+        net.core.wmem_max=67108864 \
+        net.core.rmem_default=4194304 \
+        net.core.optmem_max=4194304 \
+        net.core.netdev_max_backlog=32768 \
+        "net.ipv4.tcp_rmem=4096 1048576 134217728" \
+        "net.ipv4.tcp_wmem=4096 262144 67108864" \
+        net.ipv4.tcp_slow_start_after_idle=0 \
+        net.ipv4.tcp_moderate_rcvbuf=1 \
+        2>/dev/null || true
+
+    # Disable WiFi power save during boosted downloads to avoid RX throttling
+    command -v iw >/dev/null 2>&1 && iw dev wlp4s0 set power_save off >/dev/null 2>&1 || true
+}
+
+memboost_attach_pid() {
+    local pid="$1"
+    [ -d "/proc/$pid" ] || return 1
+    local comm
+    comm="$(cat "/proc/$pid/comm" 2>/dev/null || echo "?")"
+    write_if_exists "$pid"  "$MEMBOOST_CGROUP/cgroup.procs"
+    write_if_exists "-500"  "/proc/$pid/oom_score_adj"
+    command -v ionice >/dev/null 2>&1 && ionice -c 2 -n 0 -p "$pid" >/dev/null 2>&1 || true
+    command -v renice >/dev/null 2>&1 && renice -n -5 -p "$pid" >/dev/null 2>&1 || true
+    echo "  -> Boosted PID $pid ($comm)"
+}
+
+memboost_attach_target() {
+    local target="$1"
+    if [[ "$target" =~ ^[0-9]+$ ]]; then
+        if ! memboost_attach_pid "$target"; then
+            echo "PID $target not found." >&2
+            return 1
+        fi
+        return 0
+    fi
+
+    local pids
+    pids="$(pgrep -i -x "$target" 2>/dev/null || pgrep -i "$target" 2>/dev/null || true)"
+    local attached=0
+    local p
+    for p in $pids; do
+        [ "$p" = "$$" ] && continue
+        [ "$p" = "$PPID" ] && continue
+        if memboost_attach_pid "$p"; then
+            attached=$((attached + 1))
+        fi
+    done
+    if [ "$attached" -eq 0 ]; then
+        echo "No running process matched '$target'. (System-wide RAM download buffers are still ON; attach later with: loq-mode boost-memory add <PID|name>)"
+    fi
+}
+
+memboost_enable() {
+    local target="${1:-}"
+    memboost_save_sysctls
+    memboost_apply_sysctls
+    memboost_setup_cgroup
+
+    local low_gb
+    low_gb="$(awk '{printf "%.1f", $1/1073741824}' "$MEMBOOST_CGROUP/memory.low" 2>/dev/null || echo "?")"
+    echo "[EXPERIMENTAL] Memory Boost: ON"
+    echo "  Reserved RAM (memory.low): ~${low_gb} GiB | Swap: disabled for boosted cgroup"
+    echo "  Dirty Write Cache        : dirty_ratio=60% (bg=35%), expire=60s"
+    echo "  TCP/Socket Recv Buffers  : up to 128 MiB (rmem_default=4 MiB)"
+    echo "  Note: Uses significantly more RAM. Run 'loq-mode boost-memory off' when done to sync & restore."
+
+    if [ -n "$target" ]; then
+        memboost_attach_target "$target"
+    fi
+    logger -t loq-mode "Enabled [EXPERIMENTAL] Memory Boost (target=${target:-system-wide})"
+}
+
+memboost_disable() {
+    if [ ! -f "$MEMBOOST_STATE" ] && [ ! -d "$MEMBOOST_CGROUP" ]; then
+        echo "[EXPERIMENTAL] Memory Boost is already OFF."
+        return 0
+    fi
+
+    echo "Flushing buffered download data to disk (sync)..."
+    sync
+
+    if [ -f "$MEMBOOST_STATE" ]; then
+        while IFS='=' read -r k val; do
+            [ -n "$k" ] && sysctl -q -w "${k}=${val}" 2>/dev/null || true
+        done < "$MEMBOOST_STATE"
+        rm -f "$MEMBOOST_STATE"
+    fi
+
+    if [ -d "$MEMBOOST_CGROUP" ]; then
+        write_if_exists "0"   "$MEMBOOST_CGROUP/memory.low"
+        write_if_exists "max" "$MEMBOOST_CGROUP/memory.swap.max"
+        write_if_exists "100" "$MEMBOOST_CGROUP/io.weight"
+        write_if_exists "100" "$MEMBOOST_CGROUP/cpu.weight"
+        rmdir "$MEMBOOST_CGROUP" 2>/dev/null || true
+    fi
+
+    # Restore WiFi power save if on battery
+    if [ "$(cat "$AC_ONLINE" 2>/dev/null)" != "1" ]; then
+        command -v iw >/dev/null 2>&1 && iw dev wlp4s0 set power_save on >/dev/null 2>&1 || true
+    fi
+
+    echo "[EXPERIMENTAL] Memory Boost: OFF (all kernel RAM/TCP settings restored)"
+    logger -t loq-mode "Disabled [EXPERIMENTAL] Memory Boost and restored sysctls"
+}
+
+memboost_status() {
+    local dirty_mb wb_mb rmem_mb dirty_ratio
+    dirty_mb="$(awk '/^Dirty:/ {printf "%.1f", $2/1024}' /proc/meminfo 2>/dev/null || echo "0")"
+    wb_mb="$(awk '/^Writeback:/ {printf "%.1f", $2/1024}' /proc/meminfo 2>/dev/null || echo "0")"
+    rmem_mb="$(sysctl -n net.core.rmem_max 2>/dev/null | awk '{printf "%.0f", $1/1048576}')"
+    dirty_ratio="$(sysctl -n vm.dirty_ratio 2>/dev/null || echo "?")"
+
+    echo "=== [EXPERIMENTAL] Boost Memory Status ==="
+    if [ -f "$MEMBOOST_STATE" ]; then
+        echo "State          : ON [EXPERIMENTAL]"
+    else
+        echo "State          : OFF"
+    fi
+    echo "Dirty Buffer   : ${dirty_mb} MiB (Writeback: ${wb_mb} MiB | vm.dirty_ratio=${dirty_ratio}%)"
+    echo "TCP Recv Max   : ${rmem_mb} MiB (tcp_rmem=$(sysctl -n net.ipv4.tcp_rmem 2>/dev/null | tr '\t' ' '))"
+
+    if [ -d "$MEMBOOST_CGROUP" ]; then
+        local cur_mb low_gb swap_max procs
+        cur_mb="$(awk '{printf "%.1f", $1/1048576}' "$MEMBOOST_CGROUP/memory.current" 2>/dev/null || echo "0")"
+        low_gb="$(awk '{printf "%.2f", $1/1073741824}' "$MEMBOOST_CGROUP/memory.low" 2>/dev/null || echo "0")"
+        swap_max="$(cat "$MEMBOOST_CGROUP/memory.swap.max" 2>/dev/null || echo "?")"
+        procs="$(tr '\n' ' ' < "$MEMBOOST_CGROUP/cgroup.procs" 2>/dev/null || true)"
+        echo "Cgroup RAM     : ${cur_mb} MiB used / ${low_gb} GiB reserved (swap.max=${swap_max})"
+        if [ -n "${procs// /}" ]; then
+            echo "Boosted Procs  :"
+            local p
+            for p in $procs; do
+                echo "  - PID $p ($(cat "/proc/$p/comm" 2>/dev/null || echo "?"))"
+            done
+        else
+            echo "Boosted Procs  : (none attached)"
+        fi
+    fi
+}
+
+# ==============================================================================
+# Keep Monitor Awake (blocks screen lock, display off, and auto-sleep forever)
+# ==============================================================================
+_run_user_systemctl() {
+    if [ "$(id -u)" -ne 0 ]; then
+        systemctl --user "$@"
+        return $?
+    fi
+    local target_user="${SUDO_USER:-}"
+    if [ -z "$target_user" ] || [ "$target_user" = "root" ]; then
+        for runtime_dir in /run/user/*; do
+            [ -d "$runtime_dir" ] || continue
+            local uid
+            uid="$(basename "$runtime_dir")"
+            [ "$uid" -ge 1000 ] 2>/dev/null || continue
+            target_user="$(id -nu "$uid" 2>/dev/null || true)"
+            [ -n "$target_user" ] && break
+        done
+    fi
+    [ -n "$target_user" ] || return 1
+    local uid
+    uid="$(id -u "$target_user")"
+    runuser -u "$target_user" -- env \
+        XDG_RUNTIME_DIR="/run/user/$uid" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+        systemctl --user "$@"
+}
+
+awake_is_active() {
+    _run_user_systemctl is-active --quiet loq-awake.service 2>/dev/null
+}
+
+awake_is_enabled() {
+    _run_user_systemctl is-enabled --quiet loq-awake.service 2>/dev/null
+}
+
+awake_cmd() {
+    local action="${1:-status}"
+    case "$action" in
+        on|enable|1)
+            _run_user_systemctl daemon-reload >/dev/null 2>&1 || true
+            _run_user_systemctl enable --now loq-awake.service >/dev/null 2>&1
+            sleep 0.3
+            if awake_is_active; then
+                echo "Keep Monitor Awake: ON (persisted across reboots)"
+                echo "  -> Screen lock, display off, and auto-sleep are blocked until 'loq-mode awake off'."
+            else
+                echo "Failed to start loq-awake.service (check: systemctl --user status loq-awake.service)" >&2
+                return 1
+            fi
+            ;;
+        off|disable|0)
+            _run_user_systemctl disable --now loq-awake.service >/dev/null 2>&1 || true
+            echo "Keep Monitor Awake: OFF (normal screen lock & sleep behavior restored)"
+            ;;
+        toggle)
+            if awake_is_active; then
+                awake_cmd off
+            else
+                awake_cmd on
+            fi
+            ;;
+        status)
+            if awake_is_active; then
+                local persist="no"
+                awake_is_enabled && persist="yes (across reboots)"
+                echo "Keep Monitor Awake: ON (persist: $persist)"
+                echo "  -> Blocking: screen lock (ScreenSaver), display off, PowerDevil & logind auto-sleep"
+            else
+                echo "Keep Monitor Awake: OFF"
+            fi
+            ;;
+        -h|--help|help)
+            cat <<'EOF'
+Usage: loq-mode awake <on|off|toggle|status>   (aliases: keep-awake, caffeine)
+  on      Block screen lock, monitor off, and auto-sleep forever (even across reboots)
+  off     Disable Keep Monitor Awake and restore normal behavior
+  toggle  Toggle Keep Monitor Awake ON/OFF
+  status  Show whether Keep Monitor Awake is currently active
+EOF
+            ;;
+        *)
+            echo "Unknown awake action: $action (use: loq-mode awake on|off|toggle|status)" >&2
+            return 1
+            ;;
+    esac
+}
+
+show_status() {
+    local ac
+    ac="$(cat "$AC_ONLINE" 2>/dev/null || echo "?")"
+    local power_src="BATTERY"
+    [ "$ac" = "1" ] && power_src="AC (Plugged In)"
+
+    echo "=== LOQ 15ARP10E Power Status ==="
+    echo "Power Source   : $power_src"
+    echo "PPD Profile    : $(powerprofilesctl get 2>/dev/null || echo N/A)"
+    echo "WMI Profile    : $(cat "$WMI_PROFILE" 2>/dev/null || echo N/A)"
+    if [ -d "$WMI_ATTR" ]; then
+        echo "WMI CPU Limits : SPL=$(cat "$WMI_ATTR/ppt_pl1_spl/current_value" 2>/dev/null)W | SPPT=$(cat "$WMI_ATTR/ppt_pl2_sppt/current_value" 2>/dev/null)W | FPPT=$(cat "$WMI_ATTR/ppt_pl3_fppt/current_value" 2>/dev/null)W | CrossLoad=$(cat "$WMI_ATTR/ppt_cpu_cl/current_value" 2>/dev/null)W"
+        echo "WMI Thermal/GPU: CPU_Max=$(cat "$WMI_ATTR/cpu_temp/current_value" 2>/dev/null)C | GPU_Max=$(cat "$WMI_ATTR/gpu_temp/current_value" 2>/dev/null)C | GPU_AC_Offset=$(cat "$WMI_ATTR/gpu_nv_ac_offset/current_value" 2>/dev/null)W"
+    fi
+    echo "CPU Gov / EPP  : $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null) / $(cat /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference 2>/dev/null)"
+    echo "CPU Boost/Freq : boost=$(cat /sys/devices/system/cpu/cpufreq/boost 2>/dev/null) | min=$(awk '{printf "%.2f", $1/1000000}' /sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq 2>/dev/null)GHz | max=$(awk '{printf "%.2f", $1/1000000}' /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 2>/dev/null)GHz"
+    echo "SCX Scheduler  : $(scxctl get 2>/dev/null || echo N/A)"
+    echo "NVIDIA RTD3    : $(cat /sys/bus/pci/devices/0000:01:00.0/power/runtime_status 2>/dev/null || echo N/A)"
+    echo "PCIe ASPM      : $(cat /sys/module/pcie_aspm/parameters/policy 2>/dev/null || echo N/A)"
+    echo "WiFi PowerSave : $(iw dev wlp4s0 get power_save 2>/dev/null | awk '{print $3}' || echo N/A)"
+    echo "Audio PowerSave: $(cat /sys/module/snd_hda_intel/parameters/power_save 2>/dev/null || echo N/A)"
+    local abm
+    abm="$(cat /sys/class/drm/card*-eDP-*/amdgpu/panel_power_savings 2>/dev/null | head -n1)"
+    echo "AMD ABM Level  : ${abm:-N/A}"
+    local bl_cur bl_max bl_pct
+    bl_cur="$(cat /sys/class/backlight/amdgpu_bl1/brightness 2>/dev/null || echo 0)"
+    bl_max="$(cat /sys/class/backlight/amdgpu_bl1/max_brightness 2>/dev/null || echo 1)"
+    bl_pct="$(awk -v c="$bl_cur" -v m="$bl_max" 'BEGIN{printf "%.0f", (m>0 ? c*100/m : 0)}')"
+    echo "Backlight      : ${bl_pct}% (${bl_cur}/${bl_max})"
+    echo "Conservation   : $(cat "$CONSERVE_SYSFS" 2>/dev/null || echo N/A) (default=${CONSERVE:-0}; 0=Charge 100%, 1=Cap ~80%)"
+    if [ -f "$MEMBOOST_STATE" ]; then
+        local dirty_mb cgrp_mb
+        dirty_mb="$(awk '/^Dirty:/ {printf "%.0f", $2/1024}' /proc/meminfo 2>/dev/null || echo "0")"
+        cgrp_mb="$(awk '{printf "%.0f", $1/1048576}' "$MEMBOOST_CGROUP/memory.current" 2>/dev/null || echo "0")"
+        echo "Memory Boost   : ON [EXPERIMENTAL] (cgroup=${cgrp_mb}MiB, dirty=${dirty_mb}MiB, rmem=128MiB)"
+    else
+        echo "Memory Boost   : OFF [experimental: loq-mode boost-memory help]"
+    fi
+    if awake_is_active; then
+        echo "Keep Awake     : ON (forever prevents screen lock, display off & auto-sleep)"
+    else
+        echo "Keep Awake     : OFF (use: loq-mode awake on)"
+    fi
+    local bat_pct bat_w
+    bat_pct="$(cat /sys/class/power_supply/BAT0/capacity 2>/dev/null || echo "?")"
+    bat_w="$(awk '{printf "%.2f", $1/1000000}' /sys/class/power_supply/BAT0/power_now 2>/dev/null || echo "0.00")"
+    echo "Battery        : ${bat_pct}% (${bat_w}W draw)"
+}
+
+case "$CMD" in
+    status)
+        show_status
+        exit 0
+        ;;
+    awake|keep-awake|caffeine)
+        awake_cmd "${2:-status}"
+        exit $?
+        ;;
+    boost-memory|memboost)
+        case "${2:-status}" in
+            status)
+                memboost_status
+                exit 0
+                ;;
+            -h|--help|help)
+                cat <<'EOF'
+Usage: loq-mode boost-memory <action> [target]   [EXPERIMENTAL]
+  Concentrates RAM + large writeback & 128MiB TCP buffers onto 1 download process
+  (higher sustained download speeds in exchange for significantly higher RAM usage)
+
+  on [PID|name]      Enable Memory Boost (optionally attach a running PID or process name)
+  add <PID|name>     Attach another running PID or process name into the boosted RAM cgroup
+  run <cmd...>       Run a download command boosted as your user, then auto-sync & restore
+  off                Flush dirty RAM cache to disk (sync) and restore normal RAM/TCP settings
+  status             Show Memory Boost cgroup RAM usage, dirty cache, and TCP buffer status
+
+Examples:
+  loq-mode boost-memory run aria2c -x 16 -s 16 "https://example.com/file.iso"
+  loq-mode boost-memory on steam
+  loq-mode boost-memory on qbittorrent
+  loq-mode boost-memory off
+EOF
+                exit 0
+                ;;
+        esac
+        ;;
+    -h|--help|help)
+        cat <<'EOF'
+Usage: loq-mode <command>
+  auto                   Auto-select AC Gaming or Battery Ultrabook based on charger
+  resume                 Re-apply power mode and recover brightness/dimming after wake
+  fix-brightness         Recover stuck low brightness / KWin dimming immediately
+  ac | perf | gaming     Force AC Max Performance (65W GPU, 59/70W CPU, 144Hz, scx_lavd gaming)
+  battery | ultra        Force Battery Ultrabook (low-power, 3.2GHz cap, 60Hz, scx_lavd powersave)
+  balanced               Force Balanced mode (balanced WMI, 144Hz, scx_lavd auto)
+  conserve on|off        Toggle & save Lenovo Battery Conservation Mode (default: off / 100%)
+  awake on|off|toggle    Keep monitor awake forever (blocks screen lock, display off & sleep)
+  boost-memory [args]    [EXPERIMENTAL] Dedicate RAM + huge buffers to 1 download process
+  status                 Show live power/thermal/frequency/GPU/scheduler dashboard
+EOF
+        exit 0
+        ;;
+esac
+
+if [ "$(id -u)" -ne 0 ]; then
+    exec sudo --preserve-env=XDG_RUNTIME_DIR,WAYLAND_DISPLAY,DBUS_SESSION_BUS_ADDRESS,DISPLAY "$0" "$@"
+fi
+
+# Handle 'boost-memory run' outside the global lock so power switches don't block during long downloads
+if { [ "$CMD" = "boost-memory" ] || [ "$CMD" = "memboost" ]; } && [ "${2:-}" = "run" ]; then
+    shift 2
+    if [ "$#" -eq 0 ]; then
+        echo "Usage: loq-mode boost-memory run <command...>" >&2
+        exit 1
+    fi
+    was_active=0
+    [ -f "$MEMBOOST_STATE" ] && was_active=1
+
+    exec 9>"$LOCK_FILE"
+    flock -w 15 9 || exit 1
+    memboost_enable
+    flock -u 9
+    exec 9>&-
+
+    cleanup_run() {
+        if [ "$was_active" -eq 0 ]; then
+            exec 9>"$LOCK_FILE"
+            flock -w 15 9 || return 0
+            memboost_disable
+            flock -u 9
+            exec 9>&-
+        else
+            sync
+        fi
+    }
+    trap cleanup_run EXIT INT TERM
+
+    run_user="${SUDO_USER:-}"
+    (
+        write_if_exists "$BASHPID" "$MEMBOOST_CGROUP/cgroup.procs"
+        write_if_exists "-500"     "/proc/$BASHPID/oom_score_adj"
+        command -v ionice >/dev/null 2>&1 && ionice -c 2 -n 0 -p "$BASHPID" >/dev/null 2>&1 || true
+        command -v renice >/dev/null 2>&1 && renice -n -5 -p "$BASHPID" >/dev/null 2>&1 || true
+        if [ -n "$run_user" ] && [ "$run_user" != "root" ]; then
+            run_uid="$(id -u "$run_user")"
+            run_gid="$(id -g "$run_user")"
+            run_home="$(getent passwd "$run_user" | cut -d: -f6)"
+            exec env HOME="$run_home" USER="$run_user" LOGNAME="$run_user" \
+                setpriv --reuid="$run_uid" --regid="$run_gid" --init-groups -- "$@"
+        else
+            exec "$@"
+        fi
+    )
+    exit $?
+fi
+
+exec 9>"$LOCK_FILE"
+flock -w 15 9 || exit 1
+
+case "$CMD" in
+    auto)
+        sleep 0.3
+        if [ "$(cat "$AC_ONLINE" 2>/dev/null)" = "1" ]; then
+            apply_ac
+        else
+            apply_battery
+        fi
+        ;;
+    resume)
+        sleep 1.5
+        if [ "$(cat "$AC_ONLINE" 2>/dev/null)" = "1" ]; then
+            apply_ac
+        else
+            apply_battery
+        fi
+        fix_resume_brightness
+        ;;
+    fix-brightness)
+        fix_resume_brightness
+        ;;
+    ac|perf|performance|gaming)
+        apply_ac
+        ;;
+    battery|bat|ultra|ultrabook)
+        apply_battery
+        ;;
+    balanced|bal)
+        apply_balanced
+        ;;
+    conserve)
+        case "${2:-}" in
+            on|1)
+                save_conserve_setting "1"
+                echo "Battery Conservation Mode: ON (cap ~80%, saved to $CONF_FILE)"
+                ;;
+            off|0)
+                save_conserve_setting "0"
+                echo "Battery Conservation Mode: OFF (charge to 100%, saved to $CONF_FILE)"
+                ;;
+            *)
+                echo "Current Conservation Mode: $(cat "$CONSERVE_SYSFS" 2>/dev/null) (saved default: ${CONSERVE:-0}; use: loq-mode conserve on|off)"
+                ;;
+        esac
+        ;;
+    boost-memory|memboost)
+        case "${2:-}" in
+            on|enable)
+                memboost_enable "${3:-}"
+                ;;
+            add|attach)
+                if [ -z "${3:-}" ]; then
+                    echo "Usage: loq-mode boost-memory add <PID|process_name>" >&2
+                    exit 1
+                fi
+                if [ ! -f "$MEMBOOST_STATE" ]; then
+                    memboost_enable "${3}"
+                else
+                    memboost_setup_cgroup
+                    memboost_attach_target "${3}"
+                fi
+                ;;
+            off|disable)
+                memboost_disable
+                ;;
+            *)
+                echo "Unknown boost-memory action: ${2:-} (run 'loq-mode boost-memory help')" >&2
+                exit 1
+                ;;
+        esac
+        ;;
+    *)
+        echo "Unknown command: $CMD (run 'loq-mode help')" >&2
+        exit 1
+        ;;
+esac

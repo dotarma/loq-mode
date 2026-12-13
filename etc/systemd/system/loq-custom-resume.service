@@ -1,0 +1,10 @@
+[Unit]
+Description=Apply Lenovo LOQ 15ARP10E Dual-Mode Power Profile and Brightness Recovery on boot and resume
+After=multi-user.target power-profiles-daemon.service scx_loader.service suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/loq-mode resume
+
+[Install]
+WantedBy=multi-user.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
